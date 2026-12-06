@@ -1,9 +1,266 @@
 import json
+from fractions import Fraction
+from itertools import product
 from math import isqrt
 
 from . import curtain, excavation, station
 from .storage import STREAMS, Storage
-from .validation import Conflict, dump, fields, integer, name, require, seed_data, vector
+from .validation import Conflict, Rejected, dump, fields, integer, name, require, seed_data, vector
+
+
+# Dispatch orders keep the watch quota by default: when read and watch slots trade off,
+# the policy spending fewer watch slots is signed even if it spends a read slot.
+PREFER_KEEP = 'watch'
+
+
+def dispatch_material(data, keys):
+    fields(data, 'horizon scenarios read_slots watch_slots ticks')
+    horizon = integer(data['horizon'], 1, 4)
+    scenes = data['scenarios']
+    require(isinstance(scenes, list) and 0 < len(scenes) <= 200, '情景列表无效')
+    require(len(scenes) == len(set(scenes)), '情景标识重复')
+    for scene in scenes:
+        name(scene)
+    integer(data['read_slots'], 0, 1000)
+    integer(data['watch_slots'], 0, 1000)
+    ticks = data['ticks']
+    require(isinstance(ticks, list) and len(ticks) == horizon, '情景拍数必须与 horizon 一致')
+    for index, tick in enumerate(ticks):
+        require(isinstance(tick, dict), '逐拍情景必须为对象')
+        require(set(tick) <= {'read', 'ops'}, '逐拍情景字段不符')
+        if 'read' in tick:
+            reading = tick['read']
+            require(isinstance(reading, dict) and set(reading) == set(scenes), '读表标签须覆盖全部情景')
+            for label in reading.values():
+                require(isinstance(label, str) and 0 < len(label) <= 200, '读表标签须为非空字符串')
+        ops = tick['ops']
+        require(isinstance(ops, list) and 0 < len(ops) <= 100, '每拍至少一种作业')
+        op_names = []
+        for op in ops:
+            fields(op, 'name G', ('uses_read', 'uses_watch'))
+            op_names.append(name(op['name']))
+            for flag in ('uses_read', 'uses_watch'):
+                require(op.get(flag, False) in (True, False), f'{flag} 须为布尔值')
+            grid = op['G']
+            require(isinstance(grid, dict) and set(grid) == set(scenes), '作业逐孔热量须覆盖全部情景')
+            for scene in scenes:
+                vector(grid[scene], keys, 0, 10000)
+        require(len(op_names) == len(set(op_names)), '同拍作业名重复')
+    return data
+
+
+class DispatchPlanner:
+    """Belief-state search over one fixed multi-tick scenario segment.
+
+    A policy is a decision tree: at each tick it either reads the meter (branching on
+    the material's labels) or acts on the current belief, then branches on the G
+    vector the chosen operation actually produces per scenario.
+    """
+
+    def __init__(self, config, keys, material, energies, cumulative):
+        self.config, self.keys = config, keys
+        self.material = material
+        self.scenarios = list(material['scenarios'])
+        # Each scenario keeps an independent copy: belief pruning must not mutate the
+        # handover state later reused by refusal diagnostics.
+        self.energies = {scene: dict(energies) for scene in self.scenarios}
+        self.totals = {scene: Fraction(cumulative) for scene in self.scenarios}
+
+    def roll(self, scene, energies, cumulative, gvec):
+        ledger = {}
+        for hole in self.config['holes']:
+            key = hole['id']
+            ledger[key] = curtain.heat(hole, energies[key], 0, gvec[key], 0)
+        result = excavation.settlement(self.config, 'thaw', ledger, cumulative)
+        if not (result['increment_ok'] and result['cumulative_ok']):
+            return None
+        return {key: item['E'] for key, item in ledger.items()}, result['S']
+
+    def diagnose(self, read_left, watch_left):
+        # Evaluate every scenario in isolation under the same quota limits. Each entry
+        # says whether any standalone continuation reaches the archive and, when at
+        # least one continuation leaves frost behind, reports the worst residual, so a
+        # refusal never confuses an end-of-segment archive failure with a tick breach.
+        report = []
+        for scene in self.scenarios:
+            solo_material = self.solo_material(scene)
+            outcome = self.worst_ending(scene, 0, dict(self.energies[scene]),
+                                        self.totals[scene], read_left, watch_left, solo_material)
+            if outcome is None:
+                report.append(dict(scenario=scene, failed_tick=0, reason='settlement_limit',
+                                   g=solo_material['ticks'][0]['ops'][0]['G'][scene]))
+            else:
+                limit_tick, finishable, residual = outcome
+                report.append(dict(scenario=scene, failed_tick=limit_tick,
+                                   reason='not_archivable' if residual else 'joint_uncoverable',
+                                   standalone_finishable=finishable, residual=residual))
+        return report
+
+    def worst_ending(self, scene, index, energies, total, read_left, watch_left, material):
+        # None when every available op breaches a settlement limit at this tick;
+        # otherwise (earliest tick that can fail, whether some path reaches zero,
+        # worst residual frost among the paths that do not).
+        if index == len(material['ticks']):
+            residual = {key: energies[key] for key in self.keys if energies[key]}
+            return index, not residual, residual
+        endings = []
+        for op in material['ticks'][index]['ops']:
+            if int(op.get('uses_read', False)) > read_left or \
+                    int(op.get('uses_watch', False)) > watch_left:
+                continue
+            outcome = self.roll(scene, energies, total, op['G'][scene])
+            if outcome is None:
+                continue
+            ending = self.worst_ending(scene, index+1, dict(outcome[0]), outcome[1],
+                                       read_left-int(op.get('uses_read', False)),
+                                       watch_left-int(op.get('uses_watch', False)), material)
+            if ending is not None:
+                endings.append(ending)
+        if not endings:
+            return None
+        limit_tick = min(item[0] for item in endings)
+        finishable = any(item[1] for item in endings)
+        worst = max((sum(item[2].values()), item[2]) for item in endings)[1]
+        return limit_tick, finishable, worst
+
+    def solo_material(self, scene):
+        # The isolated planner indexes G by its own (single) scenario id: remap every
+        # per-scenario G table and reading label onto that id while keeping the values.
+        ticks = []
+        for tick in self.material['ticks']:
+            solo_tick = dict(ops=[dict(op, G={scene: op['G'][scene]}) for op in tick['ops']])
+            if 'read' in tick:
+                solo_tick['read'] = {scene: tick['read'][scene]}
+            ticks.append(solo_tick)
+        return dict(self.material, scenarios=[scene], ticks=ticks)
+
+    def search(self):
+        roots = self.build(0, tuple(self.scenarios), self.energies, self.totals,
+                           self.material['read_slots'], self.material['watch_slots'],
+                           {scene: dict(read=0, watch=0) for scene in self.scenarios})
+        unique = {}
+        for node in roots:
+            unique.setdefault(dump(node), node)
+        policies = list(unique.values())
+        pareto = [policy for policy in policies
+                  if not any(self.dominates(other, policy) for other in policies)]
+        pareto.sort(key=lambda node: (max(item['watch'] for item in node['usage'].values()),
+                                      max(item['read'] for item in node['usage'].values()),
+                                      dump(node)))
+        return pareto
+
+    @staticmethod
+    def dominates(left, right):
+        if left is right:
+            return False
+        no_worse = all(left['usage'][scene]['read'] <= right['usage'][scene]['read'] and
+                       left['usage'][scene]['watch'] <= right['usage'][scene]['watch']
+                       for scene in left['usage'])
+        strictly_less = any(left['usage'][scene]['read'] < right['usage'][scene]['read'] or
+                            left['usage'][scene]['watch'] < right['usage'][scene]['watch']
+                            for scene in left['usage'])
+        return no_worse and strictly_less
+
+    def build(self, index, belief, energies, totals, read_left, watch_left, usage):
+        if index == len(self.material['ticks']):
+            # The original entry can only archive when every hole actually reaches zero.
+            if all(all(energies[scene][key] == 0 for key in self.keys) for scene in belief):
+                return [dict(tick=index, read=False, branches=[], terminal=True,
+                             usage={scene: dict(usage[scene]) for scene in belief})]
+            return []
+        tick = self.material['ticks'][index]
+        nodes = []
+        # Defensive deep copies: sibling branches share belief ids but must never share
+        # the mutable per-scenario state a deeper recursion prunes to its own belief.
+        energies = {scene: dict(energies[scene]) for scene in belief}
+        totals = {scene: totals[scene] for scene in belief}
+        usage = {scene: dict(usage[scene]) for scene in belief}
+        for read_now in ((True, False) if 'read' in tick and read_left >= 1 else (False,)):
+            if read_now:
+                labels = {}
+                for scene in belief:
+                    labels.setdefault(tick['read'][scene], []).append(scene)
+                options = {label: self.label_options(index, group, energies, totals,
+                                                     read_left, watch_left, usage, read_now)
+                           for label, group in labels.items()}
+                if any(not choices for choices in options.values()):
+                    continue
+                for combo in product(*options.values()):
+                    branches, next_usage = [], {scene: dict(usage[scene]) for scene in belief}
+                    for (label, choices), choice in zip(labels.items(), combo):
+                        branch, branch_usage = choice
+                        branches.append(dict(observation=label, **branch))
+                        for scene, spent in branch_usage.items():
+                            next_usage[scene] = spent
+                    nodes.append(dict(tick=index, read=True, branches=branches,
+                                      terminal=False, usage=next_usage))
+            else:
+                for op in tick['ops']:
+                    built = self.op_branch(index, op, belief, energies, totals,
+                                           read_left, watch_left, usage, read_now)
+                    if built is None:
+                        continue
+                    for branch, next_usage in built:
+                        nodes.append(dict(tick=index, read=False,
+                                          branches=[dict(observation='', **branch)],
+                                          terminal=False, usage=next_usage))
+        return nodes
+
+    def label_options(self, index, group, energies, totals, read_left, watch_left, usage, read_now):
+        choices = []
+        for op in self.material['ticks'][index]['ops']:
+            built = self.op_branch(index, op, tuple(group), energies, totals,
+                                   read_left, watch_left, usage, read_now)
+            if built is not None:
+                choices.extend(built)
+        return choices
+
+    def op_branch(self, index, op, belief, energies, totals, read_left, watch_left, usage, read_now):
+        cost_read = (1 if read_now else 0) + int(op.get('uses_read', False))
+        cost_watch = int(op.get('uses_watch', False))
+        if cost_read > read_left or cost_watch > watch_left:
+            return None
+        rolled, grouped = {}, {}
+        for scene in belief:
+            outcome = self.roll(scene, energies[scene], totals[scene], op['G'][scene])
+            if outcome is None:
+                return None
+            new_energy, new_total = outcome
+            rolled[scene] = (dict(new_energy), new_total)
+            grouped.setdefault(dump(op['G'][scene]), []).append(scene)
+        children = {}
+        for gkey, group in grouped.items():
+            child_energies = {scene: dict(rolled[scene][0]) for scene in group}
+            child_totals = {scene: rolled[scene][1] for scene in group}
+            child_usage = {scene: dict(usage[scene],
+                                       read=usage[scene]['read']+cost_read,
+                                       watch=usage[scene]['watch']+cost_watch)
+                           for scene in group}
+            child_list = self.build(index+1, tuple(group), child_energies, child_totals,
+                                    read_left-cost_read, watch_left-cost_watch, child_usage)
+            if not child_list:
+                return None
+            children[gkey] = (group, child_list)
+        # G-groups are disjoint; cross-products only combine sub-policies within groups.
+        choices = []
+        for combo in product(*(child_list for _, child_list in children.values())):
+            next_usage, g_branches = {}, []
+            for (gkey, (group, _)), child in zip(children.items(), combo):
+                g_branches.append(dict(observation=gkey, op=op['name'],
+                                       scenarios=list(group), next=child))
+                for scene in group:
+                    next_usage[scene] = child['usage'][scene]
+            choices.append((dict(op=op['name'], groups={gkey: list(group)
+                                                        for gkey, (group, _) in children.items()},
+                                 g_branches=g_branches), next_usage))
+        return choices
+
+
+def first_step(node):
+    if node['read']:
+        return dict(read=True, ops=sorted({branch['op'] for branch in node['branches']}))
+    return dict(read=False, ops=[node['branches'][0]['op']])
+
 
 
 class Ledger:
@@ -66,9 +323,23 @@ class Ledger:
                       'excavation': ('settlement',)}
             snapshot = run.snapshot(tick) if subsystem is None else {t: run.get(t, tick) for t in tables[subsystem]}
             history = {t: self.store.history(t, scene, run.v) for t in
-                       ('work', 'blocks', 'trials', 'incidents', 'reasons', 'readings', 'changes', 'credentials')}
+                       ('work', 'blocks', 'trials', 'incidents', 'reasons', 'readings',
+                        'changes', 'credentials', 'orders')}
+            order_rows = history['orders']
+            dispatch = None
+            if order_rows:
+                order = order_rows[-1][3]
+                dispatch = dict(status=order['status'], issued_tick=order['issued_tick'],
+                                horizon=order['horizon'], progress=order['progress'],
+                                scenarios=order['scenarios'],
+                                remaining_scenarios=order['remaining_scenarios'],
+                                slots=dict(read=order['read_slots'], watch=order['watch_slots']),
+                                slots_used=dict(read=order['read_used'], watch=order['watch_used']),
+                                slots_left=dict(read=order['read_slots']-order['read_used'],
+                                                watch=order['watch_slots']-order['watch_used']),
+                                first_step=order['first_step'], selection=order['selection'])
             return dict(scenario=scene, version=run.v, tick=tick, config=run.config, state=run.state,
-                        snapshot=snapshot, history=history,
+                        snapshot=snapshot, history=history, dispatch=dispatch,
                         actual=excavation.loading(run.config, run.get('walls', run.state['tick']).get('', {}).get('B', 0),
                                                   run.state['layer']) if run.mode in ('joint', 'excavation') else None)
 
@@ -193,6 +464,9 @@ class Commit:
             required = 'step' if self.mode == 'joint' else f'{self.mode} step'
             require(operation == required, '此工作台不能推进该类型的时钟')
             return self.advance(data)
+        if operation == 'dispatch':
+            require(self.mode == 'joint', '派工单只受理联合账')
+            return self.dispatch(data)
         group, _, action = operation.partition(' ')
         require(group in ('station', 'excavation') and self.mode in ('joint', group), '工作台隔离')
         if group == 'station':
@@ -268,13 +542,102 @@ class Commit:
         self.put('blocks', 0, key, record)
         return record
 
+    def current_order(self):
+        rows = self.store.history('orders', self.scene, self.v)
+        if not rows:
+            return None
+        return rows[-1][3]
+
+    def dispatch(self, data):
+        require(self.state['phase'] == 'thaw', '只受理已经进入解冻的账')
+        require(not self.state['stopped'], '停工账不能签发派工单')
+        active = self.current_order()
+        require(active is None or active['status'] == 'completed', '派工单仍在执行，不能重签')
+        material = dispatch_material(data, self.keys)
+        tick = self.state['tick']
+        energies = self.energies(tick)
+        planner = DispatchPlanner(self.config, self.keys, material, energies, self.state['S'])
+        pareto = planner.search()
+        if not pareto:
+            raise Rejected('没有任何派工安排能让全部情景到期归档',
+                           diagnostics=planner.diagnose(material['read_slots'],
+                                                        material['watch_slots']))
+        policy = pareto[0]
+        runner_up = None
+        if len(pareto) > 1:
+            other = pareto[1]
+            if first_step(other) != first_step(policy):
+                runner_up = dict(preference=f'默认保留{PREFER_KEEP}名额', first_step=first_step(other))
+        order = dict(status='active', issued_tick=tick, horizon=material['horizon'],
+                     scenarios=list(material['scenarios']),
+                     remaining_scenarios=list(material['scenarios']),
+                     read_slots=material['read_slots'], watch_slots=material['watch_slots'],
+                     read_used=0, watch_used=0, progress=0,
+                     cursor=policy, policy=policy, material=material,
+                     selection=dict(rule=f'lexicographic({PREFER_KEEP}_slots_first)',
+                                    usage=policy['usage'], runner_up=runner_up),
+                     first_step=first_step(policy))
+        self.put('orders', tick, self.v, order)
+        return dict(issued=True, issued_tick=tick, first_step=order['first_step'],
+                    slots=dict(read=material['read_slots'], watch=material['watch_slots']),
+                    selection=order['selection'], scenarios=order['scenarios'])
+
+    def enforce_dispatch(self, n, data):
+        order = self.current_order()
+        if order is None or order['status'] != 'active':
+            return
+        require(n == order['issued_tick'] + order['progress'] + 1, '派工单与报拍拍号不衔接')
+        node = order['cursor']
+        require(not node.get('terminal', False), '派工单已执行完毕')
+        dispatch_info = data.get('dispatch', {})
+        require(isinstance(dispatch_info, dict), '派工信息须为对象')
+        gvec = data['G']
+        progress = order['progress']
+        if node['read']:
+            reading = dispatch_info.get('read')
+            require(reading is not None, '本拍须先人工读表，读数未到不能报拍')
+            label = name(reading)
+            branch = next((item for item in node['branches'] if item['observation'] == label), None)
+            require(branch is not None, '读数与任何在册情景不符')
+            read_cost = 1
+        else:
+            require('read' not in dispatch_info, '本拍派工单不安排读表')
+            branch = node['branches'][0]
+            read_cost = 0
+        op_name = branch['op']
+        if 'op' in dispatch_info:
+            require(dispatch_info.get('op') == op_name, '本拍只放行派工单指定的作业')
+        op = next(item for item in order['material']['ticks'][progress]['ops']
+                  if item['name'] == op_name)
+        read_cost += int(op.get('uses_read', False))
+        watch_cost = int(op.get('uses_watch', False))
+        gbranch = next((item for item in branch['g_branches']
+                        if json.loads(item['observation']) == gvec), None)
+        require(gbranch is not None, '报送热量与已知读数或前拍热量排斥，派工单不放行')
+        require(order['read_used'] + read_cost <= order['read_slots'], '人工读表名额不足')
+        require(order['watch_used'] + watch_cost <= order['watch_slots'], '双孔值守名额不足')
+        child = gbranch['next']
+        order['read_used'] += read_cost
+        order['watch_used'] += watch_cost
+        order['progress'] += 1
+        order['remaining_scenarios'] = [scene for scene in order['remaining_scenarios']
+                                        if scene in gbranch['scenarios']]
+        order['cursor'] = child
+        if child.get('terminal', False):
+            order['status'] = 'completed'
+        self.put('orders', n, self.v, order)
+
     def advance(self, data):
         n = integer(self.state['tick']+1, 1, 1000)
         frame = dict(phase=self.state['phase'], layer=self.state['layer'], minutes=[60*(n-1), 60*n])
         if self.mode in ('joint', 'station'):
             required = 'M D G' if self.mode == 'joint' else 'M D'
-            fields(data, required, ('temperatures',))
+            fields(data, required, ('temperatures', 'dispatch'))
             readings = data.get('temperatures', {})
+            if self.mode == 'joint':
+                frame['G'] = vector(data['G'], self.keys, 0, 10000)
+                if self.state['phase'] == 'thaw':
+                    self.enforce_dispatch(n, data)
             for key, entry in station.distribute(self.config['holes'], self.active_blocks(), frame['phase'],
                                                  data['M'], data['D'], readings):
                 self.put('allocation', n, key, entry)

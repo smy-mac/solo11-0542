@@ -6,6 +6,10 @@ from fractions import Fraction
 class Rejected(ValueError):
     code = 2
 
+    def __init__(self, reason, diagnostics=None):
+        super().__init__(reason)
+        self.diagnostics = diagnostics
+
 
 class Conflict(Rejected):
     code = 3

@@ -12,7 +12,7 @@ class StorageError(Exception):
 # Evidence streams have separate identities and retention rules. Revisions never update old rows.
 STREAMS = ('loops', 'holes', 'neighbors', 'layers', 'frames', 'allocation', 'readings',
            'exchange', 'heat', 'edges', 'walls', 'settlement', 'work', 'blocks',
-           'trials', 'incidents', 'reasons', 'credentials', 'changes', 'state')
+           'trials', 'incidents', 'reasons', 'credentials', 'changes', 'orders', 'state')
 
 
 class Storage:
@@ -37,7 +37,15 @@ class Storage:
 
     def schema(self, create=False):
         version = self.db.execute('PRAGMA user_version').fetchone()[0]
+        if version == 2:
+            return
         if version == 1:
+            # Thaw dispatch orders need their own evidence stream.
+            self.db.execute('''CREATE TABLE orders(
+                scenario TEXT REFERENCES scenarios(id), tick INTEGER, object TEXT,
+                v INTEGER, data TEXT NOT NULL, PRIMARY KEY(scenario,tick,object,v))''')
+            self.db.execute('CREATE INDEX orders_version ON orders(scenario,v)')
+            self.db.execute('PRAGMA user_version=2')
             return
         if version != 0 or not create or self.db.execute('SELECT name FROM sqlite_master').fetchone():
             raise StorageError(f'未初始化或未知模式版本 {version}')
@@ -54,7 +62,7 @@ class Storage:
         for table, columns in {'frames': 'tick', 'readings': "tick,object,json_extract(data, '$.revision')",
                                'credentials': 'object', 'trials': 'object', 'work': 'object'}.items():
             self.db.execute(f'CREATE UNIQUE INDEX {table}_identity ON {table}(scenario,{columns})')
-        self.db.execute('PRAGMA user_version=1')
+        self.db.execute('PRAGMA user_version=2')
 
     def put(self, table, scene, tick, obj, version, data):
         self.db.execute(f'INSERT INTO {table} VALUES(?,?,?,?,?)', (scene, tick, obj, version, dump(data)))

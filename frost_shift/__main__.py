@@ -29,7 +29,7 @@ def main(argv=None):
         parser.add_argument('--db', required=True)
         commands = parser.add_subparsers(dest='command', required=True)
         commands.add_parser('init')
-        for operation in ('seed', 'step'):
+        for operation in ('seed', 'step', 'dispatch'):
             commands.add_parser(operation).add_argument('--file', required=True)
         for group, operations in {'station': ('step', 'temperature', 'block', 'repair'), 'curtain': ('step',),
                                   'excavation': ('step', 'cut', 'backfill', 'thaw', 'close', 'resume')}.items():
@@ -60,6 +60,8 @@ def main(argv=None):
                                   None if args.command == 'show' else args.command)
     except (ValueError, FileNotFoundError) as error:
         code, result = getattr(error, 'code', 2), {'reason': str(error)}
+        if getattr(error, 'diagnostics', None) is not None:
+            result['diagnostics'] = error.diagnostics
     except (sqlite3.Error, StorageError, OSError, ArithmeticError, RuntimeError) as error:
         code, result = 4, {'reason': str(error)}
     finally:

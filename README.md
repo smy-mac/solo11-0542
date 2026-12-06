@@ -46,7 +46,9 @@ python3 -B -m frost_shift --db "$scratch/work.sqlite" step --file "$scratch/step
 |`excavation cut`、`excavation backfill`|`layer` 从 1 起。顺序实挖，最深层先回填，已回填层不能重挖。|
 |`excavation thaw`、`excavation close`|空对象。全回填且已实挖才能解冻，全孔归零且当前沉降合格才能归档。|
 |`excavation resume`|当前停工 `generation` 和当前 `basis_version`。须经过新拍并验证最新停工条件。|
-|`show`、`station show`、`curtain show`、`excavation show`|`--scenario ID`、可选 `--version V`、`--tick N`。`snapshot` 按指定拍及版本读取，`state` 和 `actual` 反映该版本提交后的当前工序及实作，`history` 保留证据。|
+|`dispatch`|仅联合解冻且未停工的账。`horizon` 为未来连续拍数（1–4），`scenarios` 为整段情景标识；同一情景逐孔热量前后相连，不能逐拍更换。`read_slots`、`watch_slots` 是人工读表与双孔值守两类名额余量。`ticks` 长度等于 `horizon`，每拍给 `ops`（作业 `name`、各情景逐孔 `G`，可选 `uses_read`、`uses_watch` 名额标记），需要读表的拍另给 `read` 标签映射。签发不推进拍号；只有全部尚可能情景都能照同一策略逐拍合格并在末拍各孔实际归零、按原入口归档时才出单。|
+|`step`（解冻派工期）|正常字段外可选 `dispatch`：读表拍给 `read` 标签和放行作业 `op`，无读表拍只给 `op`。报送 `G` 必须与已知读数或前拍热量相容，名额不足或作业不符即拒绝，拒绝不消耗版本。未签单的账照常报拍。|
+|`show`、`station show`、`curtain show`、`excavation show`|`--scenario ID`、可选 `--version V`、`--tick N`。`snapshot` 按指定拍及版本读取，`state` 和 `actual` 反映该版本提交后的当前工序及实作，`history` 保留证据。联合账另返回 `dispatch`：派工单状态、已执行到第几拍、剩余情景、两类名额余量和首选安排，关库重开后从同一进度接办。|
 |`audit`|`--scenario ID`、可选 `--version V`。从原始事件重放，输出首个差异的字段和两份证据。|
 
 ## 单位与离散规则

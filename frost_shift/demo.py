@@ -38,6 +38,8 @@ class Exercise:
             if not reject:
                 raise
             receipt = dict(operation=op, key=key, rejected=str(error), version=self.version)
+            if getattr(error, 'diagnostics', None) is not None:
+                receipt['diagnostics'] = error.diagnostics
         else:
             require(not reject, f'演示预期拒绝 {op}')
             self.version = receipt['version']
