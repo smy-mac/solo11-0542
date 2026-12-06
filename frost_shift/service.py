@@ -3,7 +3,7 @@ from math import isqrt
 
 from . import curtain, excavation, station
 from .storage import STREAMS, Storage
-from .validation import Conflict, dump, fields, integer, name, require, seed_data, vector
+from .validation import Conflict, Rejected, dump, fields, integer, name, require, seed_data, vector
 
 
 class Ledger:
@@ -66,11 +66,20 @@ class Ledger:
                       'excavation': ('settlement',)}
             snapshot = run.snapshot(tick) if subsystem is None else {t: run.get(t, tick) for t in tables[subsystem]}
             history = {t: self.store.history(t, scene, run.v) for t in
-                       ('work', 'blocks', 'trials', 'incidents', 'reasons', 'readings', 'changes', 'credentials')}
+                       ('work', 'blocks', 'trials', 'verifications', 'incidents', 'reasons',
+                        'readings', 'changes', 'credentials')}
             return dict(scenario=scene, version=run.v, tick=tick, config=run.config, state=run.state,
                         snapshot=snapshot, history=history,
                         actual=excavation.loading(run.config, run.get('walls', run.state['tick']).get('', {}).get('B', 0),
                                                   run.state['layer']) if run.mode in ('joint', 'excavation') else None)
+
+    def plan(self, scene, data):
+        with self.store.transaction(write=False):
+            self.store.schema()
+            name(scene)
+            require(self.version(scene) > 0, '场景不存在')
+            run = self.view(scene, self.version(scene))
+            return run.plan_request(data)
 
     def view(self, scene, version):
         name(scene)
@@ -196,6 +205,9 @@ class Commit:
         group, _, action = operation.partition(' ')
         require(group in ('station', 'excavation') and self.mode in ('joint', group), '工作台隔离')
         if group == 'station':
+            if action == 'plan':
+                require(self.mode == 'joint', '带载验修仅在联合演练办理')
+                return self.plan_request(data)
             return self.station_action(action, data)
         return self.work_action(action, data)
 
@@ -204,6 +216,169 @@ class Commit:
 
     def active_blocks(self):
         return {key: row['generation'] for key, row in self.block_status().items() if row['active']}
+
+    def verification_rows(self):
+        rows = self.history('verifications')
+        return [row[3] for row in rows]
+
+    def latest_verification(self, key):
+        latest = None
+        for record in self.verification_rows():
+            if record['loop'] == key:
+                latest = record
+        return latest
+
+    def pending_verification(self, key):
+        record = self.latest_verification(key)
+        if record and record['status'] == 'pending':
+            return record
+        return None
+
+    def recheck_verifications(self, affected):
+        # 测温更正后逐代复核：失效见证只作废旧依据；若该依据仍在支撑回路解锁，则按新一代重新闭锁。
+        # 先汇总全部失效依据，再判断每路是否仍有更新代次的有效验收兜底。
+        invalidated = []
+        for record in self.verification_rows():
+            if record['status'] != 'passed' or record['loaded_tick'] < affected:
+                continue
+            key = record['loop']
+            reading = self.get('readings', record['loaded_tick']).get(key)
+            flow = self.get('allocation', record['loaded_tick']).get(key, {}).get('m', 0)
+            wall = self.get('walls', record['loaded_tick'])['']['B']
+            frame = self.get('frames', record['loaded_tick'])['']
+            load = excavation.loading(self.config, wall, frame['layer'])
+            delta = reading['return'] - reading['supply'] if reading else 0
+            if flow >= self.get('loops', 0)[key]['C'] and delta > 0 and load['safe']:
+                continue
+            reason = ('missing_temperature' if not reading else
+                      'non_positive_delta' if delta <= 0 else 'bearing')
+            invalidated.append((record, reason))
+        for record, reason in invalidated:
+            key = record['loop']
+            self.put('verifications', record['loaded_tick'], f"{key}:{record['generation']}",
+                     dict(record, status='invalid', invalidated_tick=self.state['tick'],
+                          invalidated_reason=reason, source_version=self.v))
+        invalid_by_loop = {}
+        for record, _ in invalidated:
+            invalid_by_loop.setdefault(record['loop'], []).append(record['generation'])
+        for key, generations in invalid_by_loop.items():
+            protected = any(row['status'] == 'passed' and row['generation'] not in generations
+                            for row in self.verification_rows() if row['loop'] == key)
+            current = self.block_status().get(key, dict(generation=max(generations), active=False))
+            if protected or current['active'] or current['generation'] not in generations:
+                continue
+            new_generation = current['generation'] + 1
+            self.put('blocks', 0, key, dict(active=True, generation=new_generation,
+                                            evidence='temperature correction invalidates verification',
+                                            tick=self.state['tick'],
+                                            prior_verification=current['generation']))
+            self.stop('verify_basis', self.state['tick'], [key, new_generation])
+
+    def reserve_distribute(self, holes, blocked, phase, pump, demands, readings, target, design):
+        # 带载拍：先为待验回路足额留出设计流量，其余回路再按原优先序分剩余泵量。
+        remaining = pump - design
+        for hole in holes:
+            key = hole['id']
+            if key == target:
+                flow = design
+            else:
+                capacity = hole['C'] if key not in blocked else 0
+                flow = min(demands[key], capacity, remaining)
+            remaining -= flow
+            yield key, dict(M=pump, D=demands[key], C=hole['C'],
+                            effective_C=(design if key == target else (hole['C'] if key not in blocked else 0)),
+                            m=flow, shortage=demands[key]-flow, remaining=remaining,
+                            block_generation=blocked.get(key), loaded=key == target)
+
+    def simulate(self, target, beats):
+        # 纯试算：走真实的拍间能量结转与同一条结算链，但不写入任何分录、不推进拍号。
+        phase = self.state['phase']
+        require(phase == 'freeze', '解冻相位不能安排带载验修')
+        layer = self.state['layer']
+        energies = self.energies(self.state['tick'])
+        blocked = self.active_blocks()
+        require(target in blocked, '回路当前没有闭锁')
+        pending = self.pending_verification(target)
+        require(pending is not None and blocked[target] == pending['generation'], '没有待带载手续')
+        design = self.get('loops', 0)[target]['C']
+        require(isinstance(beats, list) and 1 <= len(beats) <= 4, '试排须给出一至四拍数据')
+        for index, beat in enumerate(beats):
+            fields(beat, 'M D G', ('temperatures',))
+            # distribute 是生成器，必须立即消费才会执行泵量、相位与测温校验。
+            list(station.distribute(self.config['holes'], blocked, phase, beat['M'], beat['D'],
+                                    beat.get('temperatures', {})))
+            vector(beat['G'], self.keys, 0, 10000)
+        arrangements = []
+        for loaded in range(len(beats)):
+            current = dict(energies)
+            blocks_now = dict(blocked)
+            detail = []
+            reasons = []
+            feasible = True
+            for index, beat in enumerate(beats):
+                readings = beat.get('temperatures', {})
+                if set(readings) != set(self.keys):
+                    feasible = False
+                    reasons.append(dict(tick=self.state['tick']+index+1, reason='incomplete_temperatures'))
+                if index == loaded:
+                    entries = dict(self.reserve_distribute(
+                        self.config['holes'], blocks_now, phase, beat['M'], beat['D'], readings,
+                        target, design))
+                    if beat['D'][target] < design or entries[target]['m'] != design:
+                        feasible = False
+                        reasons.append(dict(tick=self.state['tick']+index+1, reason='verification_capacity'))
+                    reading = readings.get(target)
+                    if reading is None:
+                        feasible = False
+                        reasons.append(dict(tick=self.state['tick']+index+1, reason='incomplete_temperatures'))
+                    else:
+                        delta = reading['return'] - reading['supply']
+                        if delta <= 0:
+                            feasible = False
+                            reasons.append(dict(tick=self.state['tick']+index+1, reason='non_positive_delta'))
+                else:
+                    entries = dict((key, dict(row, loaded=False)) for key, row in
+                                   station.distribute(self.config['holes'], blocks_now, phase,
+                                                      beat['M'], beat['D'], readings))
+                cooling = {}
+                for key in self.keys:
+                    reading = readings.get(key)
+                    exchanged = station.exchange(entries[key]['m'], reading)
+                    cooling[key] = exchanged['Q']
+                exposure = excavation.exposure(self.config, self.keys, layer)
+                ledger = {}
+                for hole in self.config['holes']:
+                    key = hole['id']
+                    ledger[key] = curtain.heat(hole, current[key], cooling[key], beat['G'][key], exposure[key])
+                current = {key: row['E'] for key, row in ledger.items()}
+                edges = curtain.wall(self.keys, self.config['distances'], ledger)
+                wall = curtain.bottleneck(edges)
+                load = excavation.loading(self.config, wall['B'], layer)
+                if not load['safe']:
+                    feasible = False
+                    reasons.append(dict(tick=self.state['tick']+index+1, reason='bearing',
+                                        layer=layer, wall=wall['B'], margin=load['margin']))
+                detail.append(dict(tick=self.state['tick']+index+1, loaded=index == loaded,
+                                   allocation=entries, heat=current, walls=wall, load=load,
+                                   delta=(readings[target]['return'] - readings[target]['supply']
+                                          if readings.get(target) else None)))
+                if index == loaded:
+                    blocks_now = {key: gen for key, gen in blocks_now.items() if key != target}
+            arrangements.append(dict(loaded_tick=self.state['tick']+loaded+1, feasible=feasible,
+                                     reasons=reasons, beats=detail))
+        feasible_plans = [plan for plan in arrangements if plan['feasible']]
+        default = min(feasible_plans, key=lambda plan: plan['loaded_tick'], default=None)
+        return dict(scenario=self.scene, tick=self.state['tick'], layer=layer, loop=target,
+                    generation=blocked[target], plans=arrangements,
+                    default=default['loaded_tick'] if default else None,
+                    decision=('earliest loaded tick: end the blockage as soon as every beat keeps '
+                              'the current layer bearing' if default else 'no feasible arrangement'))
+
+    def plan_request(self, data):
+        fields(data, 'loop beats')
+        key = name(data['loop'])
+        require(key in self.keys, '未知回路')
+        return self.simulate(key, data['beats'])
 
     def stop(self, reason, tick, obj, retrospective=False):
         key = dump([reason, tick, obj])
@@ -242,6 +417,7 @@ class Commit:
             reading = self.record_reading(affected, key, data['temperature'], rev+1, 'late')
             for n in range(affected, tick+1):
                 self.derive(n, recalc=True)
+            self.recheck_verifications(affected)
             return dict(old=old, new=reading, affected=[affected, tick], snapshot=self.snapshot(tick))
         fields(data, 'loop evidence' if action == 'block' else 'loop generation trial mass')
         key = name(data['loop'])
@@ -253,7 +429,27 @@ class Commit:
             self.put('blocks', 0, key, record)
             self.stop('blocked', tick, [key, record['generation']])
             return record
-        require(action == 'repair', '未知站端动作')
+        require(action == 'repair' or action == 'verify', '未知站端动作')
+        if action == 'verify':
+            require(self.mode == 'joint', '带载验修仅在联合演练办理')
+            generation = integer(data['generation'], 1, 2**63-1)
+            if generation != previous['generation']:
+                raise Conflict('旧堵塞代次')
+            require(previous['active'], '回路没有待验修事故')
+            trial = name(data['trial'])
+            if any(row[1] == trial for row in self.history('trials')) or \
+               any(row[1] == trial for row in self.history('verifications')):
+                raise Conflict('试验凭证已使用')
+            mass = integer(data['mass'], 0, 1000)
+            require(mass >= self.get('loops', 0)[key]['C'], '试验量低于设计能力')
+            pending = self.pending_verification(key)
+            require(pending is None, '该堵塞代次已登记待带载')
+            record = dict(loop=key, generation=generation, status='pending', trial=trial, mass=mass,
+                          registered_tick=tick)
+            self.put('trials', tick, trial, dict(loop=key, generation=generation, mass=mass,
+                                                  kind='loaded_verification'))
+            self.put('verifications', tick, f'{key}:{generation}', record)
+            return record
         generation = integer(data['generation'], 1, 2**63-1)
         if generation != previous['generation']:
             raise Conflict('旧堵塞代次')
@@ -271,17 +467,27 @@ class Commit:
     def advance(self, data):
         n = integer(self.state['tick']+1, 1, 1000)
         frame = dict(phase=self.state['phase'], layer=self.state['layer'], minutes=[60*(n-1), 60*n])
+        loaded = None
         if self.mode in ('joint', 'station'):
             required = 'M D G' if self.mode == 'joint' else 'M D'
-            fields(data, required, ('temperatures',))
+            fields(data, required, ('temperatures', 'verify'))
             readings = data.get('temperatures', {})
-            for key, entry in station.distribute(self.config['holes'], self.active_blocks(), frame['phase'],
-                                                 data['M'], data['D'], readings):
+            marker = data.get('verify')
+            if marker is not None:
+                require(self.mode == 'joint', '带载验修仅在联合演练办理')
+                fields(marker, 'loop generation trial')
+                loaded = self.check_loaded_request(n, marker, data, readings)
+            for key, entry in (self.reserve_distribute(
+                    self.config['holes'], self.active_blocks(), frame['phase'],
+                    data['M'], data['D'], readings, loaded['loop'], loaded['C']) if loaded else
+                    station.distribute(self.config['holes'], self.active_blocks(), frame['phase'],
+                                       data['M'], data['D'], readings)):
                 self.put('allocation', n, key, entry)
                 if key in readings:
                     self.record_reading(n, key, readings[key], 1, 'inline')
             if self.mode == 'joint':
                 frame['G'] = vector(data['G'], self.keys, 0, 10000)
+            frame['verify'] = loaded
         else:
             fields(data, 'credential')
             proof = data['credential']
@@ -317,7 +523,51 @@ class Commit:
         frame['X'] = excavation.exposure(self.config, self.keys, frame['layer'])
         self.put('frames', n, '', frame)
         self.state['tick'] = n
-        return self.derive(n)
+        snapshot = self.derive(n)
+        if loaded is not None:
+            self.complete_loaded_request(n, loaded)
+            return dict(snapshot=snapshot, verification=self.latest_verification(loaded['loop']))
+        return snapshot
+
+    def check_loaded_request(self, n, marker, data, readings):
+        # 实报带载按当时层位、闭锁和实报数据重新核对；任一条件不足即整笔拒绝，不写任何分录。
+        require(self.state['phase'] == 'freeze', '解冻相位不能安排带载验修')
+        key = name(marker['loop'])
+        require(key in self.keys, '未知回路')
+        generation = integer(marker['generation'], 1, 2**63-1)
+        trial = name(marker['trial'])
+        blocked = self.active_blocks()
+        require(key in blocked and blocked[key] == generation, '堵塞代次不符或回路未闭锁')
+        pending = self.pending_verification(key)
+        require(pending is not None and pending['generation'] == generation
+                and pending['trial'] == trial, '待验手续与登记不符')
+        design = self.get('loops', 0)[key]['C']
+        require(set(readings) == set(self.keys), '带载拍测温不完整')
+        require(data['D'][key] >= design, '待验回路请求低于设计流量')
+        require(data['M'] >= design, '总泵量不足以预留设计流量')
+        delta = readings[key]['return'] - readings[key]['supply']
+        require(delta > 0, '回供温差不为正，不能作为带载见证')
+        entries = dict(self.reserve_distribute(
+            self.config['holes'], blocked, self.state['phase'], data['M'], data['D'], readings, key, design))
+        require(entries[key]['m'] == design, '待验回路未取得设计流量')
+        return dict(loop=key, generation=generation, trial=trial, C=design, delta=delta)
+
+    def complete_loaded_request(self, n, loaded):
+        key = loaded['loop']
+        snapshot_wall = self.get('walls', n)['']['B']
+        frame = self.get('frames', n)['']
+        load = excavation.loading(self.config, snapshot_wall, frame['layer'])
+        if not load['safe']:
+            # 与 derive 的安全停工不同：带载拍承载失守意味着本拍不能作为验收依据，整笔拒绝。
+            raise Rejected(f'带载拍第 {n} 拍承载保不住当前在位层')
+        pending = self.pending_verification(key)
+        record = dict(pending, status='passed', loaded_tick=n,
+                      allocation=self.get('allocation', n)[key], delta=loaded['delta'],
+                      wall=snapshot_wall, load=load, basis_version=self.v)
+        self.put('verifications', n, f"{key}:{loaded['generation']}", record)
+        previous = self.block_status()[key]
+        self.put('blocks', 0, key, dict(previous, active=False, verified_tick=n,
+                                        verification=loaded['generation']))
 
     def derive(self, tick, recalc=False):
         frame = self.get('frames', tick)['']

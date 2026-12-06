@@ -36,11 +36,13 @@ python3 -B -m frost_shift --db "$scratch/work.sqlite" step --file "$scratch/step
 |命令|`data` 字段或查询参数|
 |---|---|
 |`seed`|`mode` 为 `joint`、`station`、`curtain`、`excavation` 之一。`rules` 为 1。`holes` 的 2–8 个条目同时定义优先序及孔序，`distances` 每项对应一对相邻孔，`layers` 含 2–4 个顺序层。|
-|`step`|仅联合模式。`M` 为泵量，`D` 为逐孔请求，`G` 为逐孔地下水热量。可选 `temperatures` 按孔提交 `supply` 和 `return`。|
+|`step`|仅联合模式。`M` 为泵量，`D` 为逐孔请求，`G` 为逐孔地下水热量。可选 `temperatures` 按孔提交 `supply` 和 `return`。可选 `verify`（含 `loop`、`generation`、`trial`）把本拍标记为待验回路的实际带载拍。|
 |`station step`|仅独立站端。与联合推进字段相同，省去 `G`。|
 |`station temperature`|`loop`、实测 `tick`、原 `revision`（缺温填 0）及 `temperature` 对象。|
 |`station block`|`loop` 和堵塞 `evidence` 标识。|
-|`station repair`|`loop`、闭锁 `generation`、唯一试验凭证 `trial`、试验量 `mass`。|
+|`station repair`|`loop`、闭锁 `generation`、唯一试验凭证 `trial`、试验量 `mass`。仅台架解锁，不安排带载，旧账照常办理。|
+|`station verify`|仅联合模式。`loop`、闭锁 `generation`、唯一台架凭证 `trial`、不低于设计能力的试验量 `mass`。登记回执只表示待带载，不解除闭锁，普通 `step` 仍给该路配零。|
+|`station plan`|仅联合模式，只读试排，不占拍、不解锁、不消耗版本。`loop` 与一至四拍的 `beats`（每拍含 `M`、`D`、`G`，可选 `temperatures`）。逐候选带载位走真实拍间能量结转与同一结算链，返回各安排的实流、逐孔能量、墙厚、承载与不可用原因；同一报送可试出两种合用安排。|
 |`curtain step`|仅独立帷幕。`credential` 含 `id`、连续 `tick`、逐孔 `Q` 和 `G`。|
 |`excavation step`|仅独立开挖。`credential` 含 `id`、连续 `tick`、逐孔拍前 `old` 与拍后 `E`、`distances`，可选逐回路缺温与堵塞列表 `missing`、`blocked`。孔距须与种子一致，拍前能量须与前一拍衔接。|
 |`excavation cut`、`excavation backfill`|`layer` 从 1 起。顺序实挖，最深层先回填，已回填层不能重挖。|
@@ -58,6 +60,17 @@ python3 -B -m frost_shift --db "$scratch/work.sqlite" step --file "$scratch/step
 - 孔距为 1–100 dm。轴向搭接是左右半径之和减孔距。正搭接时逐整数格点取两圆半宽较小者，最大半宽的两倍为边墙厚；记录第一个达到最大值的格位。全排取最薄边并列出全部瓶颈。
 - `H` 为 1–100 dm，`a` 为 1–1000 kPa，`p0` 为 0–1000 kPa，`c` 为 1–1000 kPa/dm。实作荷载需求 `P=p0+Σa`，承载 `A=cB`，余量 `A−P`，单位 kPa。无实挖层时无实挖承载风险。
 - `beta` 为 0–1 mm/kJ，`smax` 和 `Smax` 为 0–1000000 mm，接受整数或有理数字符串。解冻时零泵量、零请求，增加 `beta×Σmax(0,E旧−E新)` mm 沉降。精确分数输出为约分字符串，等值合格。
+
+## 带载验修
+
+台架试验通过只说明回路本体可用，是否真的换过热须在帷幕里借一拍泵量做带载验收。手续按堵塞代次办理，与单回路 `station repair` 并存：
+
+1. `station verify` 先登记当前闭锁代次的台架凭证，沿用一次性凭证、试验量不得低于设计能力 `C` 的要求。登记只产生 `pending` 待带载记录，闭锁仍在，普通 `step` 对该路有效能力为零。
+2. `station plan` 用接下来一至四拍的泵量、逐孔需求、温度和地下水数据试排，期间保持当前层位，每个候选只安排一次带载。试排走 `station → curtain → excavation` 的真实拍间结转，但不写分录、不推进拍号，也不代替实际报送。
+3. 带载拍先为待验回路足额预留其设计流量，再由其余可用回路按原优先序分剩余泵量。待验路请求或总泵量不足、测温不完整、回供温差不为正，或任一拍不能保住当前在位层承载，该安排即不可用于验收；无可用安排时回执区分验修条件不足与具体哪一拍承载失守。
+4. 值班台的稳定默认选择是**最早可行带载拍**（提前结束闭锁）。回执同时给全每种安排的完整段落，迟到安排实际改变的解锁拍与逐拍墙厚一并列出，不能以单拍温差或全段最薄处替两种安排定输赢。
+5. 实际带载仍通过 `step` 报送并携带 `verify` 标识，按当时层位、闭锁和实报数据重新核对，试排数据不算实绩。任一条件不足即整笔拒绝，拍号、验修状态和先前实挖保持原样。通过的带载拍同时记下真实配流、温差、墙厚与验收依据，并解除该路闭锁；工地停工仍须按现行 `excavation resume` 办理。
+6. 历史测温更正会逐代复核已通过的带载见证：见证失效时把旧依据标记为 `invalid`；若该依据仍在支撑回路解锁，则从更正发生时按新一代重新闭锁并触发停工，此后普通拍不再给该路配流，补回旧拍温差不会自行打开回路，须重新登记并完成新一代验修。实流、施工层位和暴露沿用原始事实，旧版本仍可查到当时的验收与复工。若失效时该回路已由更新一代的独立带载证据验收，只标明旧依据失效，不撤销后一次验收。
 
 ## 回执、恢复和历史
 

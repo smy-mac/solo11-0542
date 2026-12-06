@@ -31,7 +31,8 @@ def main(argv=None):
         commands.add_parser('init')
         for operation in ('seed', 'step'):
             commands.add_parser(operation).add_argument('--file', required=True)
-        for group, operations in {'station': ('step', 'temperature', 'block', 'repair'), 'curtain': ('step',),
+        for group, operations in {'station': ('step', 'temperature', 'block', 'repair', 'verify', 'plan'),
+                                  'curtain': ('step',),
                                   'excavation': ('step', 'cut', 'backfill', 'thaw', 'close', 'resume')}.items():
             sub = commands.add_parser(group).add_subparsers(dest='action', required=True)
             for action in operations:
@@ -54,7 +55,11 @@ def main(argv=None):
         elif hasattr(args, 'file'):
             request = load(args.file)
             action = getattr(args, 'action', None)
-            result = ledger.write(f'{args.command} {action}' if action else args.command, request)
+            operation = f'{args.command} {action}' if action else args.command
+            if operation == 'station plan':
+                result = ledger.plan(request['scenario'], request['data'])
+            else:
+                result = ledger.write(operation, request)
         else:
             result = ledger.query(args.scenario, args.version, args.tick,
                                   None if args.command == 'show' else args.command)

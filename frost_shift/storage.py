@@ -12,7 +12,7 @@ class StorageError(Exception):
 # Evidence streams have separate identities and retention rules. Revisions never update old rows.
 STREAMS = ('loops', 'holes', 'neighbors', 'layers', 'frames', 'allocation', 'readings',
            'exchange', 'heat', 'edges', 'walls', 'settlement', 'work', 'blocks',
-           'trials', 'incidents', 'reasons', 'credentials', 'changes', 'state')
+           'trials', 'verifications', 'incidents', 'reasons', 'credentials', 'changes', 'state')
 
 
 class Storage:
