@@ -63,12 +63,12 @@ class Ledger:
             run = self.view(scene, version)
             tick = run.state['tick'] if tick is None else integer(tick, 0, run.state['tick'])
             tables = {'station': ('allocation', 'exchange'), 'curtain': ('heat', 'edges', 'walls'),
-                      'excavation': ('settlement',)}
+                      'excavation': ('settlement',), 'survey': ()}
             snapshot = run.snapshot(tick) if subsystem is None else {t: run.get(t, tick) for t in tables[subsystem]}
             history = {t: self.store.history(t, scene, run.v) for t in
                        ('work', 'blocks', 'trials', 'incidents', 'reasons', 'readings', 'changes', 'credentials')}
             return dict(scenario=scene, version=run.v, tick=tick, config=run.config, state=run.state,
-                        snapshot=snapshot, history=history,
+                        snapshot=snapshot, history=history, survey=run.survey_view(),
                         actual=excavation.loading(run.config, run.get('walls', run.state['tick']).get('', {}).get('B', 0),
                                                   run.state['layer']) if run.mode in ('joint', 'excavation') else None)
 
@@ -142,6 +142,59 @@ def first_difference(stored, replayed, path):
     return dict(field=path, evidence=dict(stored=stored, replayed=replayed))
 
 
+# A re-measurement plan is a decision tree over spans: every value a dispatched
+# span may report either settles its surviving records or, while slots remain,
+# continues to the best follow-up span. A record is adjudicable only when the
+# same tree settles it under its own true reports; routes are never picked per
+# record. Plans whose adjudicable set is strictly covered by another plan are
+# dropped; remaining ties break toward larger coverage, then the lower span.
+def record_verdict(flags):
+    if all(flags):
+        return 'sign'
+    return 'reject' if not any(flags) else 'pending'
+
+
+def coverage_view(coverage):
+    return [dict(record=list(record), verdict=verdict) for record, verdict in sorted(coverage.items())]
+
+
+def span_plan(safes, records, span, slots, measured):
+    coverage, branches = {}, {}
+    for value in sorted({record[span] for record in records}):
+        subset = [record for record in records if record[span] == value]
+        verdict = record_verdict([safes[record] for record in subset])
+        branch = dict(verdict=verdict, records=[list(record) for record in subset])
+        if verdict == 'pending':
+            if slots > 1:
+                follow = best_plan(safes, subset, slots-1, measured | {span})
+                if follow is not None:
+                    coverage.update(follow['coverage'])
+                    branch['follow'] = follow['span']+1
+                    branch['adjudicable'] = coverage_view(follow['coverage'])
+        else:
+            for record in subset:
+                coverage[record] = verdict
+        branches[str(value)] = branch
+    return coverage, branches
+
+
+def best_plan(safes, records, slots, measured):
+    if slots < 1 or len(records) < 2:
+        return None
+    plans = []
+    for span in range(len(records[0])):
+        if span in measured or len({record[span] for record in records}) < 2:
+            continue
+        coverage, branches = span_plan(safes, records, span, slots, measured)
+        plans.append(dict(span=span, coverage=coverage, branches=branches))
+    plans = [plan for plan in plans
+             if not any(set(plan['coverage']) < set(other['coverage']) for other in plans)]
+    if not plans:
+        return None
+    plans.sort(key=lambda plan: (-len(plan['coverage']), plan['span']))
+    return plans[0] if plans[0]['coverage'] else None
+
+
 class Commit:
     def __init__(self, ledger, scene, version, config, view=False):
         self.ledger = ledger
@@ -194,6 +247,9 @@ class Commit:
             require(operation == required, '此工作台不能推进该类型的时钟')
             return self.advance(data)
         group, _, action = operation.partition(' ')
+        if group == 'survey':
+            require(self.mode in ('joint', 'excavation'), '工作台隔离')
+            return self.survey_action(action, data)
         require(group in ('station', 'excavation') and self.mode in ('joint', group), '工作台隔离')
         if group == 'station':
             return self.station_action(action, data)
@@ -384,6 +440,99 @@ class Commit:
                 if work['action'] == 'cut' and not excavation.loading(self.config, wall['B'], work['layer'])['safe']:
                     self.stop('retrospective_cut', tick, key, True)
 
+    def survey_survivors(self, order):
+        return [tuple(record) for record in order['records']
+                if all(record[int(span)-1] == value for span, value in order['reports'].items())]
+
+    def survey_safety(self, records):
+        ledger = {key: dict(r=row['r']) for key, row in self.get('heat', self.state['tick']).items()}
+        safes = {}
+        for record in records:
+            width = curtain.bottleneck(curtain.wall(self.keys, list(record), ledger))['B']
+            safes[record] = excavation.loading(self.config, width, 1)['safe']
+        return safes
+
+    def survey_view(self):
+        order = self.state.get('survey')
+        if order is None:
+            return None
+        survivors = self.survey_survivors(order)
+        safes = self.survey_safety(survivors)
+        verdict = record_verdict(list(safes.values()))
+        remaining = order['slots']-order['used']
+        measured = {int(span)-1 for span in order['reports']}
+        dispatched = order['dispatched']
+        if verdict != 'pending':
+            adjudicable = coverage_view({record: verdict for record in survivors})
+            undecidable, next_span = [], None
+        else:
+            if dispatched is not None:
+                coverage, _ = span_plan(safes, survivors, dispatched['span']-1, remaining+1, measured)
+                next_span = None
+            elif remaining > 0:
+                plan = best_plan(safes, survivors, remaining, measured)
+                coverage = plan['coverage'] if plan else {}
+                next_span = plan['span']+1 if plan else None
+            else:
+                coverage, next_span = {}, None
+            adjudicable = coverage_view(coverage)
+            undecidable = [list(record) for record in survivors if record not in coverage]
+        return dict(records=[list(record) for record in order['records']], slots=order['slots'],
+                    used=order['used'], dispatched=dispatched, reports=order['reports'],
+                    survivors=[list(record) for record in survivors], verdict=verdict,
+                    next_span=next_span, adjudicable=adjudicable, undecidable=undecidable)
+
+    def survey_action(self, action, data):
+        order = self.state.get('survey')
+        if action == 'open':
+            fields(data, 'records slots')
+            require(order is None or order['dispatched'] is None and order['used'] >= order['slots'],
+                    '已有复测工单在办理')
+            require(self.state['phase'] == 'freeze' and self.state['layer'] == 0 and self.state['tick'] > 0,
+                    '须在冻结期、第一层未实挖且已有热账时开立')
+            slots = integer(data['slots'], 1, 2)
+            spans = len(self.config['distances'])
+            records = data['records']
+            require(isinstance(records, list) and 2 <= len(records) <= 100, '需要 2 至 100 份候选记录')
+            seen, normalized = set(), []
+            for record in records:
+                require(isinstance(record, list) and len(record) == spans, '记录须为按原孔序的完整孔距组')
+                for distance in record:
+                    integer(distance, 1, 100)
+                key = tuple(record)
+                require(key not in seen, '候选记录重复')
+                seen.add(key)
+                normalized.append(list(key))
+            self.state['survey'] = dict(records=normalized, slots=slots, used=0, dispatched=None,
+                                        reports={}, opened=self.state['tick'])
+            return dict(action='open', **self.survey_view())
+        require(order is not None, '没有复测工单')
+        if action == 'dispatch':
+            fields(data, '')
+            require(order['dispatched'] is None, '尚有已派未回的跨')
+            require(order['used'] < order['slots'], '复测名额已用完')
+            survivors = self.survey_survivors(order)
+            safes = self.survey_safety(survivors)
+            require(record_verdict(list(safes.values())) == 'pending', '复测已有明确结论，无需派单')
+            measured = {int(span)-1 for span in order['reports']}
+            plan = best_plan(safes, survivors, order['slots']-order['used'], measured)
+            require(plan is not None, '当前记录无法通过复测裁决')
+            order['used'] += 1
+            order['dispatched'] = dict(span=plan['span']+1, version=self.v)
+            return dict(action='dispatch', span=plan['span']+1, branches=plan['branches'],
+                        **self.survey_view())
+        require(action == 'report', '未知复测动作')
+        fields(data, 'span distance')
+        require(order['dispatched'] is not None, '没有已派未回的跨')
+        span = integer(data['span'], 1, len(self.config['distances']))
+        require(span == order['dispatched']['span'], '回报须为本次派出的跨')
+        distance = integer(data['distance'], 1, 100)
+        require(any(record[span-1] == distance for record in self.survey_survivors(order)),
+                '读数与所有尚存记录矛盾')
+        order['reports'][str(span)] = distance
+        order['dispatched'] = None
+        return dict(action='report', span=span, distance=distance, **self.survey_view())
+
     def work_action(self, action, data):
         tick, phase, layer = (self.state[key] for key in ('tick', 'phase', 'layer'))
         width = self.get('walls', tick).get('', {}).get('B', 0)
@@ -397,6 +546,11 @@ class Commit:
                                 for item in self.history('work')), '本案已实挖过该层')
                 next_layer = target
                 require(excavation.loading(self.config, width, next_layer)['safe'], '目标层承载不足')
+                order = self.state.get('survey')
+                if order is not None and target == 1:
+                    verdict = record_verdict(list(self.survey_safety(self.survey_survivors(order)).values()))
+                    require(verdict == 'sign', '复测工单待核，第一层不能实挖' if verdict == 'pending'
+                            else '复测记录承载不足，第一层退回')
             else:
                 require(target == layer, '须由最深层回填')
                 next_layer = layer-1

@@ -46,7 +46,10 @@ python3 -B -m frost_shift --db "$scratch/work.sqlite" step --file "$scratch/step
 |`excavation cut`、`excavation backfill`|`layer` 从 1 起。顺序实挖，最深层先回填，已回填层不能重挖。|
 |`excavation thaw`、`excavation close`|空对象。全回填且已实挖才能解冻，全孔归零且当前沉降合格才能归档。|
 |`excavation resume`|当前停工 `generation` 和当前 `basis_version`。须经过新拍并验证最新停工条件。|
-|`show`、`station show`、`curtain show`、`excavation show`|`--scenario ID`、可选 `--version V`、`--tick N`。`snapshot` 按指定拍及版本读取，`state` 和 `actual` 反映该版本提交后的当前工序及实作，`history` 保留证据。|
+|`survey open`|仅联合或独立开挖。`records` 为 2–100 份候选记录，每份是按原孔序排列的完整整数孔距组且不重复；`slots` 为 1–2 次复测名额。须在冻结期、第一层尚未实挖且已有热账时开立；账上同一时间只办一张，名额用尽且派单已回后方可再开。|
+|`survey dispatch`|空对象。按当前热账与剩余名额选择复测跨号并记账，回执给出该计划可裁决的记录、各自结论与逐值分支。|
+|`survey report`|`span` 须为本次派出的跨号，`distance` 为实测孔距。与所有尚存记录矛盾的读数被退回，不消耗版本、派单或名额。|
+|`show`、`station show`、`curtain show`、`excavation show`、`survey show`|`--scenario ID`、可选 `--version V`、`--tick N`。`snapshot` 按指定拍及版本读取，`state` 和 `actual` 反映该版本提交后的当前工序及实作，`history` 保留证据；有复测工单时 `survey` 视图列出已派未回跨号、尚存完整记录、当前裁决，以及按这张复测计划到用完名额也可能无法裁决的记录。|
 |`audit`|`--scenario ID`、可选 `--version V`。从原始事件重放，输出首个差异的字段和两份证据。|
 
 ## 单位与离散规则
@@ -58,6 +61,7 @@ python3 -B -m frost_shift --db "$scratch/work.sqlite" step --file "$scratch/step
 - 孔距为 1–100 dm。轴向搭接是左右半径之和减孔距。正搭接时逐整数格点取两圆半宽较小者，最大半宽的两倍为边墙厚；记录第一个达到最大值的格位。全排取最薄边并列出全部瓶颈。
 - `H` 为 1–100 dm，`a` 为 1–1000 kPa，`p0` 为 0–1000 kPa，`c` 为 1–1000 kPa/dm。实作荷载需求 `P=p0+Σa`，承载 `A=cB`，余量 `A−P`，单位 kPa。无实挖层时无实挖承载风险。
 - `beta` 为 0–1 mm/kJ，`smax` 和 `Smax` 为 0–1000000 mm，接受整数或有理数字符串。解冻时零泵量、零请求，增加 `beta×Σmax(0,E旧−E新)` mm 沉降。精确分数输出为约分字符串，等值合格。
+- 复测裁决以当前拍热账孔半径为准：每份尚存记录按整格墙厚与瓶颈重算，再按第一层承载条件判定；全部足够为 `sign`，全部不足为 `reject`，其余为 `pending`。有工单时第一层实挖须裁决为 `sign`，待核或明确不足均拒办，其余开挖条件不变。工单与已回读数在后续拍继续有效，承载结论按当前热账重算。
 
 ## 回执、恢复和历史
 

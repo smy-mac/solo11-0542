@@ -32,7 +32,8 @@ def main(argv=None):
         for operation in ('seed', 'step'):
             commands.add_parser(operation).add_argument('--file', required=True)
         for group, operations in {'station': ('step', 'temperature', 'block', 'repair'), 'curtain': ('step',),
-                                  'excavation': ('step', 'cut', 'backfill', 'thaw', 'close', 'resume')}.items():
+                                  'excavation': ('step', 'cut', 'backfill', 'thaw', 'close', 'resume'),
+                                  'survey': ('open', 'dispatch', 'report')}.items():
             sub = commands.add_parser(group).add_subparsers(dest='action', required=True)
             for action in operations:
                 sub.add_parser(action).add_argument('--file', required=True)
