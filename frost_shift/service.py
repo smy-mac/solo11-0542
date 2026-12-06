@@ -3,7 +3,7 @@ from math import isqrt
 
 from . import curtain, excavation, station
 from .storage import STREAMS, Storage
-from .validation import Conflict, dump, fields, integer, name, require, seed_data, vector
+from .validation import Conflict, Rejected, dump, fields, integer, name, require, seed_data, vector
 
 
 class Ledger:
@@ -66,9 +66,10 @@ class Ledger:
                       'excavation': ('settlement',)}
             snapshot = run.snapshot(tick) if subsystem is None else {t: run.get(t, tick) for t in tables[subsystem]}
             history = {t: self.store.history(t, scene, run.v) for t in
-                       ('work', 'blocks', 'trials', 'incidents', 'reasons', 'readings', 'changes', 'credentials')}
+                       ('work', 'blocks', 'trials', 'incidents', 'reasons', 'readings', 'changes',
+                        'credentials', 'dispatch')}
             return dict(scenario=scene, version=run.v, tick=tick, config=run.config, state=run.state,
-                        snapshot=snapshot, history=history,
+                        snapshot=snapshot, history=history, dispatch=run.latest_dispatch(),
                         actual=excavation.loading(run.config, run.get('walls', run.state['tick']).get('', {}).get('B', 0),
                                                   run.state['layer']) if run.mode in ('joint', 'excavation') else None)
 
@@ -202,6 +203,17 @@ class Commit:
     def block_status(self):
         return self.get('blocks', 0)
 
+    def active_dispatch(self):
+        rows = self.get('dispatch', 0)
+        if not rows:
+            return None
+        agreement = rows[max(rows, key=lambda label: int(label))]
+        return agreement if agreement['status'] == 'active' else None
+
+    def latest_dispatch(self):
+        rows = self.get('dispatch', 0)
+        return rows[max(rows, key=lambda label: int(label))] if rows else None
+
     def active_blocks(self):
         return {key: row['generation'] for key, row in self.block_status().items() if row['active']}
 
@@ -230,6 +242,8 @@ class Commit:
 
     def station_action(self, action, data):
         tick = self.state['tick']
+        if action == 'dispatch':
+            return self.dispatch_sign(data)
         if action == 'temperature':
             fields(data, 'loop tick revision temperature')
             key = name(data['loop'])
@@ -268,18 +282,35 @@ class Commit:
         self.put('blocks', 0, key, record)
         return record
 
+    def dispatch_sign(self, data):
+        require(self.mode == 'joint', '保底配流仅用于联合演练')
+        require(self.state['phase'] == 'freeze' and not self.state['stopped'], '仅冻结阶段且未停工可签单')
+        require(self.state['layer'] > 0, '仅已完成实挖的冻结阶段可签单')
+        require(any(item[3]['action'] == 'cut' for item in self.history('work')), '须已完成实挖')
+        require(self.active_dispatch() is None, '有效保底约定尚未结清')
+        agreement = station.build_dispatch(self.config, self.active_blocks(), self.state['tick'],
+                                           self.state['layer'], self.energies(self.state['tick']), data)
+        label = str(len(self.history('dispatch'))+1)
+        agreement['id'] = label
+        self.put('dispatch', 0, label, agreement)
+        return dict(id=label, agreement=agreement)
+
     def advance(self, data):
         n = integer(self.state['tick']+1, 1, 1000)
         frame = dict(phase=self.state['phase'], layer=self.state['layer'], minutes=[60*(n-1), 60*n])
+        agreement = self.active_dispatch()
         if self.mode in ('joint', 'station'):
             required = 'M D G' if self.mode == 'joint' else 'M D'
             fields(data, required, ('temperatures',))
             readings = data.get('temperatures', {})
-            for key, entry in station.distribute(self.config['holes'], self.active_blocks(), frame['phase'],
-                                                 data['M'], data['D'], readings):
-                self.put('allocation', n, key, entry)
-                if key in readings:
-                    self.record_reading(n, key, readings[key], 1, 'inline')
+            if agreement is not None and self.mode == 'joint':
+                self.dispatch_flows(n, data, readings, agreement)
+            else:
+                for key, entry in station.distribute(self.config['holes'], self.active_blocks(), frame['phase'],
+                                                     data['M'], data['D'], readings):
+                    self.put('allocation', n, key, entry)
+                    if key in readings:
+                        self.record_reading(n, key, readings[key], 1, 'inline')
             if self.mode == 'joint':
                 frame['G'] = vector(data['G'], self.keys, 0, 10000)
         else:
@@ -318,6 +349,66 @@ class Commit:
         self.put('frames', n, '', frame)
         self.state['tick'] = n
         return self.derive(n)
+
+    def dispatch_flows(self, n, data, readings, agreement):
+        index = n - agreement['first']
+        require(0 <= index < len(agreement['ticks']), '保底约定已到期，按普通拍办理')
+        pump = integer(data['M'], 0, 1000)
+        demands = vector(data['D'], self.keys, 0, 1000)
+        require(isinstance(readings, dict) and readings.keys() <= set(self.keys), '未知回路测温')
+        for value in readings.values():
+            station.temperature(value)
+        require(agreement['layer'] == self.state['layer'], '约定期间层位须保持不变')
+        caps = {key: (0 if key in self.active_blocks() else hole['C'])
+                for hole, key in ((hole, hole['id']) for hole in self.config['holes'])}
+        flows, locked = station.reserve_flows(self.keys, caps, pump, demands,
+                                              agreement['ticks'][index]['reserved'])
+        remaining = pump
+        for hole in self.config['holes']:
+            key = hole['id']
+            remaining -= flows[key]
+            entry = dict(M=pump, D=demands[key], C=hole['C'], effective_C=caps[key],
+                         m=flows[key], shortage=demands[key]-flows[key], remaining=remaining,
+                         block_generation=self.active_blocks().get(key),
+                         reserved=locked[key], extra=flows[key]-locked[key])
+            self.put('allocation', n, key, entry)
+            if key in readings:
+                self.record_reading(n, key, readings[key], 1, 'inline')
+
+    def settle_dispatch(self, tick, wall):
+        agreement = self.active_dispatch()
+        if agreement is None or tick < agreement['first']:
+            return
+        index = tick - agreement['first']
+        require(index < len(agreement['ticks']), '保底约定已到期')
+        entry = agreement['ticks'][index]
+        require(entry['tick'] == tick and entry['actual'] is None, '保底拍号错位')
+        allocation = self.get('allocation', tick)
+        # 先在副本上完成全部核验，任何一项不过都不落库，整笔 step 随事务回滚。
+        floors = {key: dict(floor) for key, floor in agreement['floors'].items()}
+        for key, floor in floors.items():
+            delivered = allocation[key]['reserved']
+            floor['delivered'] += delivered
+            floor['owed'] -= delivered
+            if floor['deadline'] == tick and floor['owed'] > 0:
+                raise Rejected(f"回路 {key} 保底到期仍欠 {floor['owed']} kg")
+        if self.state['layer'] > 0:
+            load = excavation.loading(self.config, wall['B'], self.state['layer'])
+            require(load['safe'], '本拍墙厚无法守住当前已挖层承载')
+        candidate = dict(agreement, floors=floors)
+        if index < len(agreement['ticks'])-1:
+            station.prove_remainder(self.config, candidate, index, self.active_blocks(),
+                                    self.energies(tick), self.state['layer'])
+        else:
+            for floor in floors.values():
+                require(floor['owed'] <= 0, f"回路 {floor['loop']} 保底未结清")
+            candidate['status'] = 'done'
+        entry['actual'] = dict(M=allocation[self.keys[0]]['M'],
+                               flows={key: allocation[key]['m'] for key in self.keys},
+                               reserved={key: allocation[key]['reserved'] for key in self.keys})
+        agreement['floors'] = floors
+        agreement['status'] = candidate['status']
+        self.put('dispatch', 0, agreement['id'], agreement)
 
     def derive(self, tick, recalc=False):
         frame = self.get('frames', tick)['']
@@ -360,6 +451,8 @@ class Commit:
             self.put('walls', tick, '', wall)
             if self.mode in ('joint', 'excavation'):
                 self.safety(tick, frame, ledger, wall, recalc)
+            if self.mode == 'joint' and not recalc:
+                self.settle_dispatch(tick, wall)
         snapshot = self.snapshot(tick)
         if recalc:
             self.put('changes', tick, '', dict(previous_version=self.v-1, before=previous, after=snapshot,
@@ -386,6 +479,8 @@ class Commit:
 
     def work_action(self, action, data):
         tick, phase, layer = (self.state[key] for key in ('tick', 'phase', 'layer'))
+        if action in ('cut', 'backfill', 'thaw'):
+            require(self.active_dispatch() is None, '保底约定期间层位须保持不变')
         width = self.get('walls', tick).get('', {}).get('B', 0)
         if action in ('cut', 'backfill'):
             fields(data, 'layer')

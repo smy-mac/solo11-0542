@@ -38,6 +38,7 @@ python3 -B -m frost_shift --db "$scratch/work.sqlite" step --file "$scratch/step
 |`seed`|`mode` 为 `joint`、`station`、`curtain`、`excavation` 之一。`rules` 为 1。`holes` 的 2–8 个条目同时定义优先序及孔序，`distances` 每项对应一对相邻孔，`layers` 含 2–4 个顺序层。|
 |`step`|仅联合模式。`M` 为泵量，`D` 为逐孔请求，`G` 为逐孔地下水热量。可选 `temperatures` 按孔提交 `supply` 和 `return`。|
 |`station step`|仅独立站端。与联合推进字段相同，省去 `G`。|
+|`station dispatch`|仅联合模式。冻结阶段且已实挖未停工时签保底配流。`ticks` 为当前拍之后一至四个连续拍，逐拍含 `M`、逐孔 `D`、`G` 与完整 `temperatures`；`floors` 逐条给 `loop`、绝对拍 `deadline` 与最低累计实流 `amount`。签单不推进拍号。|
 |`station temperature`|`loop`、实测 `tick`、原 `revision`（缺温填 0）及 `temperature` 对象。|
 |`station block`|`loop` 和堵塞 `evidence` 标识。|
 |`station repair`|`loop`、闭锁 `generation`、唯一试验凭证 `trial`、试验量 `mass`。|
@@ -58,6 +59,12 @@ python3 -B -m frost_shift --db "$scratch/work.sqlite" step --file "$scratch/step
 - 孔距为 1–100 dm。轴向搭接是左右半径之和减孔距。正搭接时逐整数格点取两圆半宽较小者，最大半宽的两倍为边墙厚；记录第一个达到最大值的格位。全排取最薄边并列出全部瓶颈。
 - `H` 为 1–100 dm，`a` 为 1–1000 kPa，`p0` 为 0–1000 kPa，`c` 为 1–1000 kPa/dm。实作荷载需求 `P=p0+Σa`，承载 `A=cB`，余量 `A−P`，单位 kPa。无实挖层时无实挖承载风险。
 - `beta` 为 0–1 mm/kJ，`smax` 和 `Smax` 为 0–1000000 mm，接受整数或有理数字符串。解冻时零泵量、零请求，增加 `beta×Σmax(0,E旧−E新)` mm 沉降。精确分数输出为约分字符串，等值合格。
+
+## 保底配流
+
+联合演练中，值班员可在已完成实挖、尚未停工的冻结阶段，为当前拍之后至多四个连续拍签订保底约定。报送人只提交逐拍泵量、逐孔需求、完整供回温、地下水热量和每路保底（截止拍与最低累计实流），不配流量；站端按同一公斤实流在不同温差下的冷量差异，逐孔结转能量并核算相邻孔墙厚，搜索整段可行的逐拍留量。任何一拍墙厚守不住当前已挖层承载、或某路无法在截止拍前收足，整份签单被拒绝。
+
+签单采用逐拍留量：每拍先按留量锁定泵量，前排临时请求只能使用该拍尚未占用的泵量。有效约定期间普通 `step` 同样受保底与墙厚核验：到期欠量、当拍承载不足或剩余各拍无法补足都会拒绝，且不消耗版本、整笔回滚；实报与预测不同时，以实际配流和换热更新欠账，并从实际拍后状态复核尚未发生各拍。约定期间层位锁定，不受理开挖、回填与解冻；结清后自动恢复原孔序办理。查询结果的 `dispatch` 给出各路 `delivered`、`owed` 与 `deadline`，并随 `audit` 按版本重放。
 
 ## 回执、恢复和历史
 
