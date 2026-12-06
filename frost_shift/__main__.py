@@ -39,6 +39,12 @@ def main(argv=None):
             selection(sub.add_parser('show'))
         selection(commands.add_parser('show'))
         selection(commands.add_parser('audit'), tick=False)
+        certify_parser = commands.add_parser('certify', help='签发节流核定单（离线评分）')
+        certify_parser.add_argument('--file', required=True)
+        certificate_parser = commands.add_parser('certificate', help='查询节流核定单与当前资格')
+        certificate_parser.add_argument('--scenario', required=True)
+        certificate_parser.add_argument('--key')
+        certificate_parser.add_argument('--id')
         commands.add_parser('demo').add_argument('--case', default='all', choices=(
             'all', 'station', 'curtain', 'excavation', 'temperature', 'blockage', 'thaw'))
         args = parser.parse_args(argv)
@@ -51,6 +57,11 @@ def main(argv=None):
         elif args.command == 'audit':
             result = ledger.audit(args.scenario, args.version)
             code = 0 if result['ok'] else 5
+        elif args.command == 'certify':
+            request = load(args.file)
+            result = ledger.certify(request)
+        elif args.command == 'certificate':
+            result = ledger.certificate(args.scenario, args.key, args.id)
         elif hasattr(args, 'file'):
             request = load(args.file)
             action = getattr(args, 'action', None)
